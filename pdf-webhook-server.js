@@ -1,602 +1,686 @@
 require('dotenv').config();
+
+const { timingSafeEqual } = require('crypto');
 const express = require('express');
-const { chromium } = require('playwright');
-const fs = require('fs').promises;
-const path = require('path');
-const os = require('os');
 const axios = require('axios');
 const FormData = require('form-data');
+const { WexBrowserDownloader } = require('./wex-browser-downloader');
 
-const app = express();
+function readBoundedInteger(name, fallback, minimum, maximum) {
+    const rawValue = process.env[name];
+    if (rawValue === undefined || rawValue === '') {
+        return fallback;
+    }
 
-// Environment variables with defaults
-const PORT = process.env.PORT || 3053;
-const PERSISTENT_DIR = process.env.PERSISTENT_DIR || path.join(os.tmpdir(), 'wexdownloader-temp');
-const HEADLESS = process.env.HEADLESS !== 'false'; // Default true unless explicitly set to false
-const MAX_RETRIES = parseInt(process.env.MAX_RETRIES || '3');
-const MISSIVE_API_KEY = process.env.MISSIVE_API_KEY;
-const FUELREPORTWEBHOOK = process.env.FUELREPORTWEBHOOK;
-const EFSREPORTWEBHOOK = process.env.EFSREPORTWEBHOOK;
-const RETRY_DELAY = 2000; // 2 seconds
-
-// Validate required environment variables
-if (!MISSIVE_API_KEY) {
-    console.warn('⚠️  WARNING: MISSIVE_API_KEY is not set. The server will not be able to fetch message details.');
-    console.warn('⚠️  Please set MISSIVE_API_KEY in your .env file or environment variables.');
+    const value = Number(rawValue);
+    if (!Number.isInteger(value) || value < minimum || value > maximum) {
+        console.warn(`Invalid ${name}=${rawValue}; using ${fallback}`);
+        return fallback;
+    }
+    return value;
 }
 
-// Global browser instance that stays running
-let globalBrowser = null;
+const config = Object.freeze({
+    port: readBoundedInteger('PORT', 3053, 1, 65535),
+    maxRetries: readBoundedInteger('MAX_RETRIES', 3, 0, 10),
+    retryDelayMs: readBoundedInteger('RETRY_DELAY_MS', 2000, 0, 60000),
+    downloadTimeoutMs: readBoundedInteger('DOWNLOAD_TIMEOUT_MS', 60000, 1000, 300000),
+    maxFileBytes: readBoundedInteger('MAX_FILE_BYTES', 50 * 1024 * 1024, 1024, 200 * 1024 * 1024),
+    browserIdleMs: readBoundedInteger('BROWSER_IDLE_MS', 30000, 0, 3600000),
+    maxConcurrentDownloads: readBoundedInteger('MAX_CONCURRENT_DOWNLOADS', 1, 1, 8),
+    maxQueuedDownloads: readBoundedInteger('MAX_QUEUED_DOWNLOADS', 20, 0, 1000),
+    missiveTimeoutMs: readBoundedInteger('MISSIVE_TIMEOUT_MS', 10000, 1000, 120000),
+    webhookTimeoutMs: readBoundedInteger('WEBHOOK_TIMEOUT_MS', 30000, 1000, 300000),
+    shutdownTimeoutMs: readBoundedInteger('SHUTDOWN_TIMEOUT_MS', 120000, 1000, 600000),
+    missiveApiKey: process.env.MISSIVE_API_KEY || '',
+    fuelReportWebhook: process.env.FUELREPORTWEBHOOK || '',
+    efsReportWebhook: process.env.EFSREPORTWEBHOOK || '',
+    processReportToken: process.env.PROCESSREPORT_TOKEN || ''
+});
 
-app.use(express.json({ limit: '50mb' }));
+if (!config.missiveApiKey) {
+    console.warn('MISSIVE_API_KEY is not configured; report jobs cannot fetch email details.');
+}
+if (!config.processReportToken) {
+    console.warn('PROCESSREPORT_TOKEN is not configured; protected POST endpoints will return 503.');
+}
 
-// Ensure persistent directory exists
-async function ensurePersistentDir() {
+const downloader = new WexBrowserDownloader({
+    maxRetries: config.maxRetries,
+    retryDelayMs: config.retryDelayMs,
+    downloadTimeoutMs: config.downloadTimeoutMs,
+    maxFileBytes: config.maxFileBytes,
+    browserIdleMs: config.browserIdleMs,
+    logger: console
+});
+
+class BoundedTaskQueue {
+    constructor(concurrency, maximumQueued) {
+        this.concurrency = concurrency;
+        this.maximumQueued = maximumQueued;
+        this.active = 0;
+        this.pending = [];
+        this.accepting = true;
+        this.idleWaiters = [];
+    }
+
+    tryEnqueue(task) {
+        if (!this.accepting) {
+            return false;
+        }
+
+        if (this.active < this.concurrency) {
+            this.#start(task);
+            return true;
+        }
+
+        if (this.pending.length >= this.maximumQueued) {
+            return false;
+        }
+
+        this.pending.push(task);
+        return true;
+    }
+
+    #start(task) {
+        this.active++;
+        Promise.resolve()
+            .then(task)
+            .catch(error => {
+                console.error(`Report job failed: ${safeErrorMessage(error)}`);
+            })
+            .finally(() => {
+                this.active--;
+                const nextTask = this.pending.shift();
+                if (nextTask) {
+                    this.#start(nextTask);
+                } else if (this.active === 0) {
+                    const waiters = this.idleWaiters.splice(0);
+                    waiters.forEach(resolve => resolve());
+                }
+            });
+    }
+
+    stopAccepting() {
+        this.accepting = false;
+    }
+
+    onIdle() {
+        if (this.active === 0 && this.pending.length === 0) {
+            return Promise.resolve();
+        }
+        return new Promise(resolve => this.idleWaiters.push(resolve));
+    }
+
+    status() {
+        return {
+            accepting: this.accepting,
+            active: this.active,
+            queued: this.pending.length,
+            concurrency: this.concurrency,
+            maximumQueued: this.maximumQueued
+        };
+    }
+}
+
+const downloadQueue = new BoundedTaskQueue(
+    config.maxConcurrentDownloads,
+    config.maxQueuedDownloads
+);
+
+function safeErrorMessage(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return message
+        .replace(/https?:\/\/[^\s\]})>'"]+/gi, match => redactSensitiveUrl(match))
+        .replace(/(fileId=)[^&\s"'<>]+/gi, '$1<redacted>')
+        .replace(/(https:\/\/(?:manage\.fleetone\.com|emgr\.efsllc\.com)\/[^?\s]+)\?[^\s]*/gi, '$1?<redacted>');
+}
+
+function redactIdentifier(value) {
+    if (!value) {
+        return 'not provided';
+    }
+    const text = String(value).replace(/[\0-\x1f\x7f]/g, '?');
+    return text.length <= 8 ? '<redacted>' : `...${text.slice(-8)}`;
+}
+
+function redactUrl(value) {
     try {
-        await fs.access(PERSISTENT_DIR);
-        console.log(`✓ Using persistent directory: ${PERSISTENT_DIR}`);
+        const parsed = new URL(value);
+        return `${parsed.origin}${parsed.pathname}${parsed.search ? '?<redacted>' : ''}`;
     } catch {
-        await fs.mkdir(PERSISTENT_DIR, { recursive: true });
-        console.log(`✓ Created persistent directory: ${PERSISTENT_DIR}`);
+        return '<invalid URL>';
     }
 }
 
-// Initialize browser on startup
-async function initBrowser() {
-    if (!globalBrowser) {
-        console.log(`Initializing browser (headless: ${HEADLESS})...`);
-        globalBrowser = await chromium.launch({
-            headless: HEADLESS
-        });
-        console.log('✓ Browser initialized and ready');
+function redactSensitiveUrl(value) {
+    try {
+        const parsed = new URL(value);
+        return `${parsed.origin}/<redacted>`;
+    } catch {
+        return '<invalid URL>';
     }
-    return globalBrowser;
 }
 
-// Ensure browser is closed on process exit
-process.on('SIGINT', async () => {
-    console.log('\nShutting down gracefully...');
-    if (globalBrowser) {
-        await globalBrowser.close();
+function requestHasValidToken(req) {
+    if (!config.processReportToken) {
+        return false;
     }
-    process.exit(0);
-});
 
-process.on('SIGTERM', async () => {
-    if (globalBrowser) {
-        await globalBrowser.close();
+    const authorization = req.get('authorization') || '';
+    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+    const suppliedToken = req.get('x-wex-webhook-token') || bearerMatch?.[1] || '';
+    const expected = Buffer.from(config.processReportToken);
+    const supplied = Buffer.from(suppliedToken);
+
+    return expected.length === supplied.length && timingSafeEqual(expected, supplied);
+}
+
+function requireProcessReportToken(req, res, next) {
+    if (!config.processReportToken) {
+        return res.status(503).json({ error: 'PROCESSREPORT_TOKEN is not configured' });
     }
-    process.exit(0);
-});
+    if (!requestHasValidToken(req)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+    return next();
+}
 
-// Fetch message details from Missive API
+function getMessageBody(messageData) {
+    if (messageData?.messages && !Array.isArray(messageData.messages)) {
+        return messageData.messages.body || '';
+    }
+    if (Array.isArray(messageData?.messages) && messageData.messages.length > 0) {
+        return messageData.messages[0]?.body || '';
+    }
+    return messageData?.message?.body || messageData?.body || '';
+}
+
+function decodeHtmlUrl(value) {
+    return value
+        .replace(/&amp;/gi, '&')
+        .replace(/&#0*38;/gi, '&')
+        .replace(/&#x0*26;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0*39;/gi, "'");
+}
+
+function validateWexDownloadUrl(candidate) {
+    let parsed;
+    try {
+        parsed = new URL(decodeHtmlUrl(candidate));
+    } catch {
+        return null;
+    }
+
+    const allowedHosts = new Set(['manage.fleetone.com', 'emgr.efsllc.com']);
+    if (parsed.protocol !== 'https:'
+        || !allowedHosts.has(parsed.hostname.toLowerCase())
+        || (parsed.port && parsed.port !== '443')
+        || parsed.username
+        || parsed.password) {
+        return null;
+    }
+
+    const queryKeys = [...parsed.searchParams.keys()].map(key => key.toLowerCase());
+    const fileId = [...parsed.searchParams.entries()]
+        .find(([key]) => key.toLowerCase() === 'fileid')?.[1];
+    if (!queryKeys.includes('getjobfile') || !fileId || fileId.length > 1024) {
+        return null;
+    }
+
+    return parsed.href;
+}
+
+// Prefer an actual WEX getJobFile link. The first href in these emails is often
+// a logo/help link, and accepting arbitrary hrefs would turn this into an SSRF sink.
+function extractDownloadUrl(messageData) {
+    const body = getMessageBody(messageData);
+    if (!body) {
+        throw new Error('No message body found in Missive response');
+    }
+
+    const candidates = [
+        ...[...body.matchAll(/href\s*=\s*["']([^"']+)["']/gi)].map(match => match[1]),
+        ...[...body.matchAll(/https:\/\/(?:manage\.fleetone\.com|emgr\.efsllc\.com)\/[^\s"'<>]+/gi)]
+            .map(match => match[0])
+    ];
+
+    for (const candidate of candidates) {
+        const reportUrl = validateWexDownloadUrl(candidate);
+        if (reportUrl) {
+            console.log(`Extracted WEX report URL: ${redactUrl(reportUrl)}`);
+            return reportUrl;
+        }
+    }
+
+    console.error(`No WEX report URL found in message body (${body.length} characters).`);
+    throw new Error('No valid WEX download URL found in message body');
+}
+
 async function fetchMissiveMessage(messageId) {
-    if (!MISSIVE_API_KEY) {
+    if (!config.missiveApiKey) {
         throw new Error('MISSIVE_API_KEY is not configured');
     }
 
-    const url = `https://public.missiveapp.com/v1/messages/${messageId}?includeBody=true&includeConversation=true`;
-    console.log(`📡 Fetching message from Missive API...`);
-    console.log(`   URL: ${url}`);
-    
+    const safeMessageId = encodeURIComponent(messageId);
+    const url = `https://public.missiveapp.com/v1/messages/${safeMessageId}?includeBody=true&includeConversation=true`;
+    console.log(`Fetching Missive message ${redactIdentifier(messageId)}.`);
+
     try {
         const response = await axios.get(url, {
             headers: {
-                'Authorization': `Bearer ${MISSIVE_API_KEY}`,
-                'Accept': 'application/json'
+                Authorization: `Bearer ${config.missiveApiKey}`,
+                Accept: 'application/json'
             },
-            timeout: 10000
+            timeout: config.missiveTimeoutMs,
+            maxContentLength: 10 * 1024 * 1024
         });
-        
-        console.log('✓ Successfully fetched message details from Missive');
-        
-        // Log the structure for debugging
-        if (response.data?.messages) {
-            if (typeof response.data.messages === 'object' && !Array.isArray(response.data.messages)) {
-                console.log('   Messages is an object (single message)');
-                if (response.data.messages.body) {
-                    console.log('   Message body found in messages.body');
-                    // Log first 200 chars of body for debugging
-                    const bodyPreview = response.data.messages.body.substring(0, 200);
-                    console.log(`   Body preview: ${bodyPreview}...`);
-                }
-            } else if (Array.isArray(response.data.messages)) {
-                console.log(`   Messages is an array with ${response.data.messages.length} item(s)`);
-            }
-        } else {
-            console.log('   Response structure:', Object.keys(response.data));
-        }
-        
+        const body = getMessageBody(response.data);
+        console.log(`Fetched Missive message (${body.length} body characters).`);
         return response.data;
     } catch (error) {
-        console.error('❌ Failed to fetch from Missive API:', error.message);
-        if (error.response) {
-            console.error('   Response status:', error.response.status);
-            console.error('   Response data:', JSON.stringify(error.response.data).substring(0, 200));
-        }
-        throw new Error(`Failed to fetch message from Missive: ${error.message}`);
+        const status = error.response?.status ? ` (HTTP ${error.response.status})` : '';
+        throw new Error(`Failed to fetch message from Missive${status}: ${safeErrorMessage(error)}`);
     }
 }
 
-// Extract download URL from message body
-function extractDownloadUrl(messageData) {
-    console.log('🔍 Extracting URL from message body...');
-    
-    let body = '';
-    
-    // Check for body in different possible locations based on Missive API response structure
-    // The API returns { messages: { body: "..." } } where messages is an OBJECT not array
-    if (messageData.messages && typeof messageData.messages === 'object' && !Array.isArray(messageData.messages)) {
-        // messages is an object (single message)
-        body = messageData.messages.body || '';
-        console.log('   Found body in messages.body (object format)');
-    } else if (messageData.messages && Array.isArray(messageData.messages) && messageData.messages.length > 0) {
-        // messages is an array (multiple messages)
-        body = messageData.messages[0].body || '';
-        console.log('   Found body in messages[0].body (array format)');
-    } else if (messageData.message?.body) {
-        body = messageData.message.body;
-        console.log('   Found body in message.body');
-    } else if (messageData.body) {
-        body = messageData.body;
-        console.log('   Found body in root body');
-    }
-    
-    if (!body) {
-        console.error('❌ No message body found in response');
-        console.error('   Available keys:', Object.keys(messageData));
-        throw new Error('No message body found in Missive response');
-    }
-    
-    // Primary method: Extract href URL and decode HTML entities
-    const hrefMatch = body.match(/href="([^"]+)"/);
-    if (hrefMatch && hrefMatch[1]) {
-        // Decode HTML entities (especially &amp; to &)
-        let url = hrefMatch[1].replace(/&amp;/g, '&');
-        console.log(`✓ Extracted download URL: ${url}`);
-        return url;
-    }
-    
-    // Fallback patterns if href extraction fails
-    console.log('   Primary extraction failed, trying fallback patterns...');
-    const patterns = [
-        /Download at:\s*<a[^>]*href="([^"]+)"/i,
-        /https:\/\/manage\.fleetone\.com\/[^\s"'<>]+getJobFile[^\s"'<>]+/gi,
-        /(https?:\/\/[^\s"'<>]+\.pdf[^\s"'<>]*)/gi
-    ];
-    
-    for (const pattern of patterns) {
-        const matches = body.match(pattern);
-        if (matches) {
-            let url = matches[1] || matches[0];
-            // Decode HTML entities
-            url = url.replace(/&amp;/g, '&');
-            console.log(`✓ Extracted download URL (fallback): ${url}`);
-            return url;
-        }
-    }
-    
-    // Log the body for debugging if no URL found
-    console.error('❌ Could not find URL in message body');
-    console.error('   Body content (first 500 chars):');
-    console.error('   ' + body.substring(0, 500));
-    throw new Error('No download URL found in message body');
-}
-
-// Determine webhook URL and type based on filename
 function determineWebhookConfig(fileName) {
-    console.log(`🎯 Determining webhook routing for file: ${fileName}`);
-
+    const lowerFileName = fileName.toLowerCase();
     let webhookUrl;
     let reportType;
-
-    const lowerFileName = fileName.toLowerCase();
+    let environmentName;
 
     if (lowerFileName.includes('grandtotalreport') || lowerFileName.startsWith('transactionreport')) {
-        webhookUrl = FUELREPORTWEBHOOK;
+        webhookUrl = config.fuelReportWebhook;
         reportType = 'FuelReport';
-        if (lowerFileName.includes('grandtotalreport')) {
-            console.log('   ✓ File contains "GrandTotalReport" - routing to FUELREPORTWEBHOOK');
-        } else {
-            console.log('   ✓ File starts with "TransactionReport" - routing to FUELREPORTWEBHOOK');
-        }
+        environmentName = 'FUELREPORTWEBHOOK';
     } else if (lowerFileName === 'enhancedtransactionreport.csv') {
-        webhookUrl = FUELREPORTWEBHOOK;
+        webhookUrl = config.fuelReportWebhook;
         reportType = 'ItemizedFuelReport';
-        console.log('   ✓ File is "EnhancedTransactionReport.csv" - routing to FUELREPORTWEBHOOK as ItemizedFuelReport');
+        environmentName = 'FUELREPORTWEBHOOK';
     } else {
-        webhookUrl = EFSREPORTWEBHOOK;
+        webhookUrl = config.efsReportWebhook;
         reportType = 'EFSReport';
-        console.log('   ✓ File does not match Fuel Report patterns - routing to EFSREPORTWEBHOOK');
+        environmentName = 'EFSREPORTWEBHOOK';
     }
 
     if (!webhookUrl) {
-        const envVar = reportType === 'FuelReport' || reportType === 'ItemizedFuelReport' ? 'FUELREPORTWEBHOOK' : 'EFSREPORTWEBHOOK';
-        throw new Error(`${envVar} environment variable is not configured`);
+        throw new Error(`${environmentName} environment variable is not configured`);
     }
 
-    console.log(`   Webhook URL: ${webhookUrl}`);
-    console.log(`   Report Type: ${reportType}`);
+    let parsedWebhook;
+    try {
+        parsedWebhook = new URL(webhookUrl);
+    } catch {
+        throw new Error(`${environmentName} is not a valid URL`);
+    }
+    if (!['http:', 'https:'].includes(parsedWebhook.protocol)) {
+        throw new Error(`${environmentName} must use HTTP or HTTPS`);
+    }
 
+    console.log(`Routing ${fileName} as ${reportType} to ${redactSensitiveUrl(webhookUrl)}.`);
     return { webhookUrl, reportType };
 }
 
-async function downloadWithRetry(page, url, tempDir, retries = 0) {
-    try {
-        console.log(`📥 Download attempt ${retries + 1}/${MAX_RETRIES + 1}`);
-        console.log(`   URL: ${url}`);
-        
-        // Set up download handler before navigation
-        const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
-        
-        // Navigate to the URL
-        page.goto(url, { 
-            waitUntil: 'commit',
-            timeout: 30000 
-        }).catch(err => {
-            // Ignore navigation errors for direct downloads
-            console.log('   Navigation completed (direct download expected)');
-        });
-        
-        // Wait for download to start
-        const download = await downloadPromise;
-        
-        // Wait for download to complete and save to our directory
-        const fileName = download.suggestedFilename();
-        const targetPath = path.join(tempDir, fileName);
-        
-        // Save the download to our target path
-        await download.saveAs(targetPath);
-        
-        console.log(`✓ Downloaded file: ${fileName}`);
-        console.log(`   Saved to: ${targetPath}`);
-        
-        // Verify file exists and has content
-        const stats = await fs.stat(targetPath);
-        console.log(`   File size: ${(stats.size / 1024).toFixed(2)} KB`);
-        
-        if (stats.size === 0) {
-            throw new Error('Downloaded file is empty');
-        }
-        
-        return { downloadPath: targetPath, fileName };
-        
-    } catch (error) {
-        console.error(`❌ Download attempt ${retries + 1} failed: ${error.message}`);
-        
-        if (retries < MAX_RETRIES) {
-            console.log(`   Retrying in ${RETRY_DELAY/1000} seconds...`);
-            await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
-            
-            // Refresh the page before retry
-            try {
-                await page.reload({ timeout: 5000 });
-                console.log('   Page reloaded for retry');
-            } catch (reloadError) {
-                console.log('   Page reload failed, continuing with retry');
-            }
-            
-            return downloadWithRetry(page, url, tempDir, retries + 1);
-        }
-        throw error;
+function contentTypeForFile(fileName) {
+    const lowerFileName = fileName.toLowerCase();
+    if (lowerFileName.endsWith('.pdf')) {
+        return 'application/pdf';
     }
+    if (lowerFileName.endsWith('.csv')) {
+        return 'text/csv; charset=utf-8';
+    }
+    throw new Error(`Unsupported downloaded file type: ${fileName}`);
 }
 
-app.post('/processreport', async (req, res) => {
-    console.log(`\n${'='.repeat(60)}`);
-    console.log(`[${new Date().toISOString()}] New process report request`);
-    console.log(`${'='.repeat(60)}`);
-    
-    // Store request data for processing
-    const requestData = Array.isArray(req.body) ? req.body[0] : req.body;
-    
-    // Quick validation
-    if (!requestData) {
-        return res.status(400).json({ 
+function validateDownloadResult(result) {
+    if (!result || !Buffer.isBuffer(result.buffer) || result.buffer.length === 0) {
+        throw new Error('Browser downloader returned an empty or invalid file');
+    }
+    if (result.buffer.length > config.maxFileBytes) {
+        throw new Error(`Downloaded file exceeds the ${config.maxFileBytes}-byte limit`);
+    }
+    if (typeof result.fileName !== 'string'
+        || !result.fileName
+        || /[\\/\0-\x1f\x7f]/.test(result.fileName)) {
+        throw new Error('Browser downloader returned an unsafe filename');
+    }
+
+    const attempts = Number.isInteger(result.attempts) && result.attempts > 0
+        ? result.attempts
+        : (Number.isInteger(result.retries) && result.retries >= 0 ? result.retries + 1 : 1);
+
+    return {
+        buffer: result.buffer,
+        fileName: result.fileName,
+        contentType: contentTypeForFile(result.fileName),
+        attempts,
+        retries: attempts - 1
+    };
+}
+
+async function sendToWebhook({ webhookUrl, reportType, fileBuffer, fileName, contentType, conversationId, messageId }) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= config.maxRetries + 1; attempt++) {
+        try {
+            console.log(`Sending ${fileName} to ${redactSensitiveUrl(webhookUrl)} (attempt ${attempt}/${config.maxRetries + 1}).`);
+            const formData = new FormData();
+            formData.append('file', fileBuffer, {
+                filename: fileName,
+                contentType,
+                knownLength: fileBuffer.length
+            });
+            formData.append('type', reportType);
+            formData.append('conversationId', conversationId || '');
+            formData.append('messageId', messageId);
+
+            const response = await axios.post(webhookUrl, formData, {
+                headers: {
+                    ...formData.getHeaders(),
+                    'Content-Length': formData.getLengthSync()
+                },
+                maxBodyLength: config.maxFileBytes + (1024 * 1024),
+                maxContentLength: 1024 * 1024,
+                timeout: config.webhookTimeoutMs
+            });
+            return { response, attempts: attempt, retries: attempt - 1 };
+        } catch (error) {
+            lastError = error;
+            console.error(`Webhook attempt ${attempt} failed: ${safeErrorMessage(error)}`);
+            if (attempt <= config.maxRetries) {
+                await new Promise(resolve => setTimeout(resolve, config.retryDelayMs));
+            }
+        }
+    }
+
+    throw new Error(
+        `Failed to send report after ${config.maxRetries + 1} attempts: ${safeErrorMessage(lastError)}`
+    );
+}
+
+function conversationFromMessageData(messageData) {
+    const message = Array.isArray(messageData?.messages)
+        ? messageData.messages[0]
+        : messageData?.messages;
+    return message?.conversation?.id || messageData?.message?.conversation?.id || '';
+}
+
+async function processDownloadAsync(requestData, messageId, initialConversationId) {
+    let conversationId = initialConversationId;
+    console.log(`Processing report for message ${redactIdentifier(messageId)}.`);
+
+    const messageData = await fetchMissiveMessage(messageId);
+    conversationId = conversationFromMessageData(messageData) || conversationId;
+    const downloadUrl = extractDownloadUrl(messageData);
+    const download = validateDownloadResult(await downloader.download(downloadUrl));
+    const { webhookUrl, reportType } = determineWebhookConfig(download.fileName);
+    const webhook = await sendToWebhook({
+        webhookUrl,
+        reportType,
+        fileBuffer: download.buffer,
+        fileName: download.fileName,
+        contentType: download.contentType,
+        conversationId,
+        messageId
+    });
+
+    console.log(
+        `Processed ${download.fileName}: ${download.buffer.length} bytes, `
+        + `${download.retries} download retries, ${webhook.retries} webhook retries, `
+        + `webhook HTTP ${webhook.response.status}.`
+    );
+
+    return {
+        fileName: download.fileName,
+        reportType,
+        bytes: download.buffer.length,
+        downloadAttempts: download.attempts,
+        downloadRetries: download.retries,
+        webhookAttempts: webhook.attempts,
+        webhookRetries: webhook.retries,
+        webhookStatus: webhook.response.status
+    };
+}
+
+function extractRequestData(body) {
+    const requestData = Array.isArray(body) ? body[0] : body;
+    if (!requestData || typeof requestData !== 'object') {
+        return null;
+    }
+
+    const messageId = requestData.latest_message?.id
+        || requestData.body?.latest_message?.id
+        || requestData.message?.id
+        || requestData.body?.message?.id;
+    const conversationId = requestData.conversation?.id
+        || requestData.body?.conversation?.id
+        || '';
+
+    if (typeof messageId !== 'string'
+        || messageId.length === 0
+        || messageId.length > 256
+        || /[\0-\x1f\x7f]/.test(messageId)) {
+        return { requestData, messageId: '', conversationId };
+    }
+    return {
+        requestData,
+        messageId,
+        conversationId: typeof conversationId === 'string' && conversationId.length <= 256
+            ? conversationId
+            : ''
+    };
+}
+
+const app = express();
+const jsonBodyParser = express.json({ limit: '2mb' });
+
+app.post('/processreport', requireProcessReportToken, jsonBodyParser, (req, res) => {
+    const extracted = extractRequestData(req.body);
+    if (!extracted) {
+        return res.status(400).json({
             error: 'Invalid request format',
             details: 'Request body is empty or invalid'
         });
     }
-    
-    // Check for message ID and conversation ID
-    let messageId;
-    let conversationId;
-    
-    if (requestData.latest_message?.id) {
-        messageId = requestData.latest_message.id;
-    } else if (requestData.body?.latest_message?.id) {
-        messageId = requestData.body.latest_message.id;
-    } else if (requestData.message?.id) {
-        messageId = requestData.message.id;
-    } else if (requestData.body?.message?.id) {
-        messageId = requestData.body.message.id;
-    }
-    
-    if (requestData.conversation?.id) {
-        conversationId = requestData.conversation.id;
-    } else if (requestData.body?.conversation?.id) {
-        conversationId = requestData.body.conversation.id;
-    }
-    
-    if (!messageId) {
-        return res.status(400).json({ 
+    if (!extracted.messageId) {
+        return res.status(400).json({
             error: 'Missing message ID',
-            details: 'Could not find message ID in request'
+            details: 'Could not find a valid message ID in request'
         });
     }
-    
-    // Immediately respond with 200 to acknowledge receipt
-    res.status(200).json({ 
-        success: true,
-        message: 'Webhook received, processing download',
-        messageId: messageId,
-        conversationId: conversationId || null,
-        timestamp: new Date().toISOString()
+
+    const accepted = downloadQueue.tryEnqueue(async () => {
+        console.log(`Starting queued report ${redactIdentifier(extracted.messageId)}.`);
+        await processDownloadAsync(
+            extracted.requestData,
+            extracted.messageId,
+            extracted.conversationId
+        );
     });
-    
-    // Process the download asynchronously (after response sent)
-    processDownloadAsync(requestData, messageId, conversationId).catch(error => {
-        console.error('❌ Async processing failed:', error);
+
+    if (!accepted) {
+        res.set('Retry-After', '30');
+        return res.status(downloadQueue.accepting ? 429 : 503).json({
+            error: downloadQueue.accepting ? 'Report queue is full' : 'Server is shutting down',
+            queue: downloadQueue.status()
+        });
+    }
+
+    return res.status(200).json({
+        success: true,
+        message: 'Webhook received; report processing was queued',
+        messageId: extracted.messageId,
+        conversationId: extracted.conversationId || null,
+        queue: downloadQueue.status(),
+        timestamp: new Date().toISOString()
     });
 });
 
-// Async function to process the download after responding
-async function processDownloadAsync(requestData, messageId, conversationId) {
-    let context;
-    let page;
-    let tempDir;
-    let downloadPath;
-    
-    try {
-        // Log processing details
-        console.log('📨 Processing download asynchronously:');
-        console.log(`   Message ID: ${messageId}`);
-        console.log(`   Conversation ID from webhook: ${conversationId || 'Not provided'}`);
-        console.log('   Request data keys:', Object.keys(requestData));
-        
-        // Log the full request body for debugging (optional)
-        if (process.env.DEBUG === 'true') {
-            console.log('\n📋 Full Request Body (first 2000 chars):');
-            const bodyStr = JSON.stringify(requestData, null, 2);
-            console.log(bodyStr.substring(0, 2000));
-            if (bodyStr.length > 2000) {
-                console.log('... (truncated)');
-            }
-        }
-        
-        let webhookUrl;
-        
-        // Check for webhook URL (may come from n8n wrapper)
-        if (requestData.webhookUrl) {
-            webhookUrl = requestData.webhookUrl;
-            console.log('   Found webhookUrl in request');
-        }
-        
-        console.log(`   Webhook URL from request: ${webhookUrl || 'None (will use env vars based on filename)'}`);
-        console.log(`   Execution Mode: ${requestData.executionMode || 'not specified'}`);
-        
-        // Fetch message details from Missive API
-        const messageData = await fetchMissiveMessage(messageId);
-        
-        // Get the correct conversation ID from the API response
-        // The API returns it at messages.conversation.id
-        if (messageData?.messages?.conversation?.id) {
-            conversationId = messageData.messages.conversation.id;
-            console.log(`✓ Updated conversation ID from API: ${conversationId}`);
-        }
-        
-        // Extract download URL from message
-        const downloadUrl = extractDownloadUrl(messageData);
-        
-        // Ensure browser is initialized
-        const browser = await initBrowser();
-        
-        // Create temp directory within persistent directory
-        tempDir = path.join(PERSISTENT_DIR, `download-${Date.now()}-${Math.random().toString(36).substring(7)}`);
-        await fs.mkdir(tempDir, { recursive: true });
-        console.log(`📁 Created temp directory: ${tempDir}`);
-        
-        // Create a new context for this download
-        context = await browser.newContext({
-            acceptDownloads: true,
-            downloadsPath: tempDir
+app.post('/restart-browser', requireProcessReportToken, jsonBodyParser, async (req, res) => {
+    const queueStatus = downloadQueue.status();
+    if (queueStatus.active > 0 || queueStatus.queued > 0) {
+        return res.status(409).json({
+            error: 'Cannot restart browser while report jobs are active or queued',
+            queue: queueStatus
         });
-        
-        page = await context.newPage();
-        
-        // Download with retry logic
-        const result = await downloadWithRetry(page, downloadUrl, tempDir);
-        downloadPath = result.downloadPath;
-        const fileName = result.fileName;
-        
-        // Determine webhook URL and type based on filename
-        const webhookConfig = determineWebhookConfig(fileName);
-        webhookUrl = webhookConfig.webhookUrl;  // Override any provided webhook URL
-        const reportType = webhookConfig.reportType;
-        
-        // Read the file as binary
-        console.log(`📖 Reading file from: ${downloadPath}`);
-        const fileBuffer = await fs.readFile(downloadPath);
-        console.log(`📊 File loaded into memory: ${(fileBuffer.length / 1024).toFixed(2)} KB`);
-        
-        if (!fileBuffer || fileBuffer.length === 0) {
-            throw new Error('Failed to read file or file is empty');
-        }
-        
-        // Send file to output webhook with retry
-        let webhookResponse;
-        let webhookRetries = 0;
-        
-        while (webhookRetries <= MAX_RETRIES) {
-            try {
-                console.log(`📤 Sending to webhook (attempt ${webhookRetries + 1}/${MAX_RETRIES + 1})...`);
-                console.log(`   URL: ${webhookUrl}`);
-                console.log(`   Report Type: ${reportType}`);
-                console.log(`   Conversation ID: ${conversationId || 'Not provided'}`);
-                console.log(`   Message ID: ${messageId}`);
-                
-                const formData = new FormData();
-                
-                // Ensure buffer is properly attached with correct metadata
-                formData.append('file', fileBuffer, {
-                    filename: fileName,
-                    contentType: 'application/pdf',
-                    knownLength: fileBuffer.length
-                });
-                formData.append('type', reportType);
-                formData.append('conversationId', conversationId || '');
-                formData.append('messageId', messageId);
-                
-                console.log(`   FormData prepared with file: ${fileName} (${fileBuffer.length} bytes)`);
-                
-                webhookResponse = await axios.post(webhookUrl, formData, {
-                    headers: {
-                        ...formData.getHeaders(),
-                        'Content-Length': formData.getLengthSync()
-                    },
-                    maxBodyLength: Infinity,
-                    maxContentLength: Infinity,
-                    timeout: 30000
-                });
-                
-                console.log(`✓ File sent successfully to webhook (status: ${webhookResponse.status})`);
-                break;
-                
-            } catch (webhookError) {
-                webhookRetries++;
-                console.error(`❌ Webhook attempt ${webhookRetries} failed: ${webhookError.message}`);
-                
-                if (webhookRetries > MAX_RETRIES) {
-                    throw new Error(`Failed to send to webhook after ${MAX_RETRIES} attempts: ${webhookError.message}`);
-                }
-                
-                console.log(`   Retrying in ${RETRY_DELAY/1000} seconds...`);
-                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
-            }
-        }
-        
-        console.log(`✅ Success! Report processed and sent`);
-        console.log(`   File: ${fileName}`);
-        console.log(`   Type: ${reportType}`);
-        console.log(`   Size: ${(fileBuffer.length / 1024).toFixed(2)} KB`);
-        console.log(`   Webhook Status: ${webhookResponse.status}`);
-        console.log(`   Download Retries: 0`);
-        console.log(`   Webhook Retries: ${webhookRetries > 0 ? webhookRetries - 1 : 0}`);
-        
-    } catch (error) {
-        console.error('❌ Error processing download asynchronously:', error);
-        console.error('   Stack:', error.stack);
-        // Since we already responded, just log the error
-    } finally {
-        // Clean up temp files and directory
-        if (downloadPath) {
-            try {
-                await fs.unlink(downloadPath);
-                console.log('🧹 Cleaned up downloaded file');
-            } catch (err) {
-                console.error('   Error deleting temp file:', err.message);
-            }
-        }
-        
-        if (tempDir) {
-            try {
-                // List and clean any remaining files
-                const files = await fs.readdir(tempDir);
-                if (files.length > 0) {
-                    console.log(`🧹 Cleaning ${files.length} remaining files...`);
-                    for (const file of files) {
-                        try {
-                            await fs.unlink(path.join(tempDir, file));
-                        } catch (err) {
-                            console.error(`   Error deleting ${file}:`, err.message);
-                        }
-                    }
-                }
-                await fs.rmdir(tempDir);
-                console.log('🧹 Cleaned up temp directory');
-            } catch (err) {
-                console.error('   Error deleting temp directory:', err.message);
-            }
-        }
-        
-        // Close the context and page (not the browser)
-        if (page) {
-            await page.close();
-        }
-        if (context) {
-            await context.close();
-        }
-        
-        console.log(`${'='.repeat(60)}\n`);
     }
-}
 
-// Health check endpoint
-app.get('/health', async (req, res) => {
-    const browserStatus = globalBrowser ? 'running' : 'not initialized';
-    res.json({ 
-        status: 'healthy',
-        port: PORT,
+    try {
+        await downloader.restart();
+        return res.json({
+            success: true,
+            message: 'Browser restarted successfully',
+            browser: downloader.status(),
+            timestamp: new Date().toISOString()
+        });
+    } catch (error) {
+        console.error(`Browser restart failed: ${safeErrorMessage(error)}`);
+        return res.status(500).json({
+            error: 'Failed to restart browser',
+            details: safeErrorMessage(error),
+            timestamp: new Date().toISOString()
+        });
+    }
+});
+
+app.get('/health', (req, res) => {
+    let browserStatus;
+    try {
+        browserStatus = downloader.status();
+    } catch (error) {
+        browserStatus = { state: 'unknown', error: safeErrorMessage(error) };
+    }
+
+    res.json({
+        status: downloadQueue.accepting ? 'healthy' : 'draining',
+        downloader: 'playwright-chromium-headless-shell',
         browser: browserStatus,
+        queue: downloadQueue.status(),
         config: {
-            headless: HEADLESS,
-            maxRetries: MAX_RETRIES,
-            persistentDir: PERSISTENT_DIR,
-            missiveApiConfigured: !!MISSIVE_API_KEY,
-            fuelReportWebhookConfigured: !!FUELREPORTWEBHOOK,
-            efsReportWebhookConfigured: !!EFSREPORTWEBHOOK
+            maxRetries: config.maxRetries,
+            browserIdleMs: config.browserIdleMs,
+            downloadTimeoutMs: config.downloadTimeoutMs,
+            maxFileBytes: config.maxFileBytes,
+            processReportTokenConfigured: !!config.processReportToken,
+            missiveApiConfigured: !!config.missiveApiKey,
+            fuelReportWebhookConfigured: !!config.fuelReportWebhook,
+            efsReportWebhookConfigured: !!config.efsReportWebhook
         },
         uptime: process.uptime(),
         timestamp: new Date().toISOString()
     });
 });
 
-// Endpoint to manually restart browser
-app.post('/restart-browser', async (req, res) => {
-    try {
-        console.log('🔄 Restarting browser...');
-        if (globalBrowser) {
-            await globalBrowser.close();
-            globalBrowser = null;
-        }
-        await initBrowser();
-        res.json({ 
-            success: true,
-            message: 'Browser restarted successfully',
-            timestamp: new Date().toISOString()
-        });
-    } catch (error) {
-        console.error('❌ Failed to restart browser:', error.message);
-        res.status(500).json({ 
-            error: 'Failed to restart browser',
-            details: error.message,
-            timestamp: new Date().toISOString()
-        });
+app.use((error, req, res, next) => {
+    if (res.headersSent) {
+        return next(error);
     }
+    if (error?.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'JSON request body exceeds the 2 MB limit' });
+    }
+    if (error instanceof SyntaxError && Object.prototype.hasOwnProperty.call(error, 'body')) {
+        return res.status(400).json({ error: 'Malformed JSON request body' });
+    }
+    console.error(`Request failed: ${safeErrorMessage(error)}`);
+    return res.status(500).json({ error: 'Internal server error' });
 });
 
-// Start server
-app.listen(PORT, async () => {
-    console.log(`\n${'='.repeat(60)}`);
-    console.log(`WexDownloader Server v4.0`);
-    console.log(`${'='.repeat(60)}`);
-    console.log(`📋 Configuration:`);
-    console.log(`   Port: ${PORT}`);
-    console.log(`   Persistent Directory: ${PERSISTENT_DIR}`);
-    console.log(`   Browser Mode: ${HEADLESS ? 'Headless' : 'Visible'}`);
-    console.log(`   Max Retries: ${MAX_RETRIES}`);
-    console.log(`   Missive API: ${MISSIVE_API_KEY ? '✓ Configured' : '✗ Not configured (WARNING)'}`);
-    console.log(`   Fuel Report Webhook: ${FUELREPORTWEBHOOK ? '✓ Configured' : '✗ Not configured'}`);
-    console.log(`   EFS Report Webhook: ${EFSREPORTWEBHOOK ? '✓ Configured' : '✗ Not configured'}`);
-    console.log(`\n📡 Endpoints:`);
-    console.log(`   POST http://localhost:${PORT}/processreport`);
-    console.log(`   GET  http://localhost:${PORT}/health`);
-    console.log(`   POST http://localhost:${PORT}/restart-browser`);
-    console.log(`${'='.repeat(60)}\n`);
-    
-    // Ensure persistent directory exists
-    await ensurePersistentDir();
-    
-    // Initialize browser on startup
-    await initBrowser();
-});
+let httpServer = null;
+let shutdownPromise = null;
+
+function logStartup() {
+    console.log('WexDownloader minimal Playwright server');
+    console.log(`Listening on port ${config.port}.`);
+    console.log('Browser mode: lazy Chromium headless shell.');
+    console.log(`Queue: ${config.maxConcurrentDownloads} active, ${config.maxQueuedDownloads} waiting.`);
+    console.log(`Browser idle close: ${config.browserIdleMs} ms.`);
+    console.log(`Missive API configured: ${!!config.missiveApiKey}.`);
+    console.log(`Fuel webhook configured: ${!!config.fuelReportWebhook}.`);
+    console.log(`EFS webhook configured: ${!!config.efsReportWebhook}.`);
+    console.log(`Process endpoint token configured: ${!!config.processReportToken}.`);
+}
+
+function startServer() {
+    if (httpServer) {
+        return httpServer;
+    }
+    httpServer = app.listen(config.port, logStartup);
+    return httpServer;
+}
+
+function shutdown(reason = 'shutdown') {
+    if (shutdownPromise) {
+        return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+        console.log(`Beginning graceful ${reason}.`);
+        downloadQueue.stopAccepting();
+
+        const serverClosed = new Promise(resolve => {
+            if (!httpServer) {
+                resolve();
+                return;
+            }
+            httpServer.close(() => resolve());
+            httpServer.closeIdleConnections?.();
+        });
+
+        const gracefulWork = (async () => {
+            await downloadQueue.onIdle();
+            await downloader.close();
+            await serverClosed;
+        })();
+
+        let timeout;
+        try {
+            await Promise.race([
+                gracefulWork,
+                new Promise((resolve, reject) => {
+                    timeout = setTimeout(
+                        () => reject(new Error(`Graceful shutdown exceeded ${config.shutdownTimeoutMs} ms`)),
+                        config.shutdownTimeoutMs
+                    );
+                    timeout.unref?.();
+                })
+            ]);
+            console.log('Graceful shutdown complete.');
+        } finally {
+            clearTimeout(timeout);
+        }
+    })();
+
+    return shutdownPromise;
+}
+
+if (require.main === module) {
+    startServer();
+
+    const handleSignal = signal => {
+        shutdown(signal)
+            .then(() => process.exit(0))
+            .catch(error => {
+                console.error(`Shutdown failed: ${safeErrorMessage(error)}`);
+                process.exit(1);
+            });
+    };
+    process.once('SIGINT', () => handleSignal('SIGINT'));
+    process.once('SIGTERM', () => handleSignal('SIGTERM'));
+}
+
+module.exports = {
+    app,
+    config,
+    downloader,
+    downloadQueue,
+    startServer,
+    shutdown,
+    fetchMissiveMessage,
+    extractDownloadUrl,
+    determineWebhookConfig,
+    processDownloadAsync,
+    contentTypeForFile,
+    validateWexDownloadUrl
+};

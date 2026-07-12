@@ -1,41 +1,55 @@
-# Use the official Playwright image which has browsers pre-installed
-FROM mcr.microsoft.com/playwright:v1.40.0-focal
+FROM node:22-bookworm-slim
 
-# Create app directory
+ENV NODE_ENV=production \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 WORKDIR /app
 
-# Copy only package files first (for better caching)
-COPY package*.json ./
+# Runtime libraries required by Playwright's Chromium headless shell on Debian 12.
+# Keep this list explicit: `playwright install --with-deps` installs substantially
+# more than this service needs.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        fonts-liberation \
+        libfontconfig1 \
+        libfreetype6 \
+        libasound2 \
+        libatk-bridge2.0-0 \
+        libatk1.0-0 \
+        libatspi2.0-0 \
+        libcairo2 \
+        libcups2 \
+        libdbus-1-3 \
+        libdrm2 \
+        libgbm1 \
+        libglib2.0-0 \
+        libnspr4 \
+        libnss3 \
+        libpango-1.0-0 \
+        libx11-6 \
+        libxcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxext6 \
+        libxfixes3 \
+        libxkbcommon0 \
+        libxrandr2 \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install dependencies (this layer will be cached if package.json doesn't change)
-RUN npm ci --only=production
+COPY package.json package-lock.json ./
 
-# Install Chromium browser (this will also be cached)
-RUN npx playwright install chromium
+RUN npm ci --omit=dev --no-audit --no-fund \
+    && npx playwright install --only-shell chromium \
+    && npm cache clean --force \
+    && chown -R node:node /app /ms-playwright
 
-# Copy application files (these change more frequently)
-COPY pdf-webhook-server.js ./
-COPY .env.example ./
-COPY docker-entrypoint.sh ./
+COPY --chown=node:node pdf-webhook-server.js wex-browser-downloader.js ./
 
-# Create temp directory and setup entrypoint
-RUN mkdir -p /app/temp \
-    && chmod +x docker-entrypoint.sh
+USER node
 
-# Create a non-root user to run the app
-RUN groupadd -r appuser && useradd -r -g appuser appuser \
-    && chown -R appuser:appuser /app
-
-# For Coolify persistent volumes, run as root to handle permissions
-# Comment out USER directive to run as root
-# USER appuser
-
-# Expose the port
 EXPOSE 3053
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD node -e "require('http').get('http://localhost:' + (process.env.PORT || 3053) + '/health', (r) => {r.statusCode === 200 ? process.exit(0) : process.exit(1)})"
+    CMD node -e "const r=require('http').get('http://127.0.0.1:'+(process.env.PORT||3053)+'/health',x=>{x.resume();process.exit(x.statusCode===200?0:1)});r.on('error',()=>process.exit(1));r.setTimeout(2000,()=>{r.destroy();process.exit(1)})"
 
-# Use entrypoint script to handle permissions
-ENTRYPOINT ["./docker-entrypoint.sh"]
+CMD ["node", "pdf-webhook-server.js"]

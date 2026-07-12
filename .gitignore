@@ -80,6 +80,9 @@ Thumbs.db
 # Downloaded files
 *.pdf
 downloads/
+wex-downloads/
+test-results/
+playwright-report/
 
 # Old versions
 pdf-webhook-server-old.js

@@ -1,319 +1,132 @@
 # WexDownloader
 
-A robust Express.js server that integrates with Missive to automatically download report files and forward them to webhook endpoints. Perfect for automated report processing workflows.
+WexDownloader receives a Missive webhook, opens the WEX `getJobFile` link in a minimal Playwright browser, validates the resulting PDF or CSV, and forwards it to the appropriate processing webhook.
 
-## Features
+The browser is deliberate: ordinary HTTP clients are rejected by WEX's Imperva JavaScript challenge. This version installs only Playwright's Chromium **headless shell**, starts it on the first job, reuses it briefly, and closes it after an idle timeout. It does not keep a browser profile or downloaded reports on disk.
 
-- **Missive Integration**: Automatically fetches message details and extracts download URLs
-- **Persistent Browser Instance**: Keeps Playwright browser running between requests for faster processing
-- **Configurable Retry Logic**: Automatic retry for both downloads and webhook delivery
-- **Environment Variables**: Full configuration through environment variables
-- **Clean Temp Management**: Automatically cleans up temporary files after processing
-- **Health Monitoring**: Built-in health check endpoint for container orchestration
-- **Docker Ready**: Optimized for deployment with Coolify, Kubernetes, or any container platform
-- **Verbose Logging**: Detailed logging with visual indicators for debugging
+## Why this build is lightweight
 
-## Quick Start
+- Playwright is pinned to `1.61.0`, whose Chromium headless shell 149 was verified against the live WEX links.
+- The image is based on `node:22-bookworm-slim` with an explicit minimal runtime-library set.
+- `playwright install --only-shell chromium` omits full Chromium and GUI/X11 tooling.
+- One browser is launched lazily; each report gets an isolated temporary context.
+- The default queue runs one report at a time and closes Chromium after 30 seconds idle.
+- Browser downloads are streamed into a bounded in-memory buffer and validated before forwarding.
 
-### Local Development
+The verified image ingredients measured about 199 MiB compressed. An active live download measured about 284 MiB combined proportional memory on the test host; actual deployment figures vary by platform. The Compose example caps the service at 512 MiB and bounds queued work.
 
-1. Clone the repository:
-```bash
-git clone https://github.com/wkalamaras/wexdownloader.git
-cd wexdownloader
-```
+## Setup
 
-2. Install dependencies:
-```bash
+Requirements: Node.js 22.13 or newer.
+
+```powershell
 npm install
-```
-
-3. Create `.env` file:
-```bash
-cp .env.example .env
-# Edit .env and add your MISSIVE_API_KEY
-```
-
-4. Start the server:
-```bash
+npx playwright install --only-shell chromium
+Copy-Item .env.example .env
+npm test
 npm start
 ```
 
-## API Endpoints
+Configure `.env` before starting. `PROCESSREPORT_TOKEN`, `MISSIVE_API_KEY`, `FUELREPORTWEBHOOK`, and `EFSREPORTWEBHOOK` are required for real report processing.
+
+## API
 
 ### `POST /processreport`
 
-Processes a Missive webhook, downloads the linked file, and forwards it to a specified endpoint.
+Send the original Missive webhook JSON and authenticate with either header:
 
-**Request Body:**
+```http
+Authorization: Bearer <PROCESSREPORT_TOKEN>
+```
+
+or:
+
+```http
+X-Wex-Webhook-Token: <PROCESSREPORT_TOKEN>
+```
+
+The service validates the request, places it in the bounded queue, and immediately acknowledges it. Downloading and webhook delivery continue asynchronously. A full queue returns `429` with `Retry-After`; an unconfigured token returns `503`; a wrong token returns `401`. Authentication occurs before the bounded 2 MiB JSON body is parsed.
+
+Example body:
+
 ```json
 {
   "body": {
-    "latest_message": {
-      "id": "475cde7c-6d2a-e9b8-0e5c-e07ab16fa677",
-      "subject": "Your job 'Wex - Daily Fuel Total Report'",
-      "preview": "Job completed...",
-      "from_field": {
-        "address": "emanager@efsllc.com"
-      }
-    },
-    "conversation": {
-      "id": "a04efb81-5235-42c3-b760-a2e242d1e775",
-      "users": [...]
-    }
-  },
-  "webhookUrl": "https://your-webhook-endpoint.com/receive",
-  "executionMode": "production"
-}
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "message": "File downloaded and sent successfully",
-  "messageId": "475cde7c-6d2a-e9b8-0e5c-e07ab16fa677",
-  "fileName": "TransactionReport.pdf",
-  "fileSize": "245.67 KB",
-  "webhookResponse": 200,
-  "downloadRetries": 0,
-  "webhookRetries": 0,
-  "timestamp": "2024-01-15T12:34:56.789Z"
+    "latest_message": { "id": "475cde7c-6d2a-e9b8-0e5c-e07ab16fa677" },
+    "conversation": { "id": "a04efb81-5235-42c3-b760-a2e242d1e775" }
+  }
 }
 ```
 
 ### `GET /health`
 
-Health check endpoint for monitoring and container orchestration.
-
-**Response:**
-```json
-{
-  "status": "healthy",
-  "port": 3053,
-  "browser": "running",
-  "config": {
-    "headless": true,
-    "maxRetries": 3,
-    "persistentDir": "/tmp/wexdownloader-temp",
-    "missiveApiConfigured": true
-  },
-  "uptime": 3600,
-  "timestamp": "2024-01-15T12:34:56.789Z"
-}
-```
+Returns process uptime, queue occupancy, configuration presence, and browser state. `stopped` is healthy: the browser launches lazily on the next accepted report.
 
 ### `POST /restart-browser`
 
-Manually restart the Playwright browser instance if needed.
+Uses the same token as `/processreport`. It returns `409` while jobs are active or queued. A manual restart is normally unnecessary because a disconnected browser is discarded and relaunched automatically.
 
-## Environment Variables
+## Report routing
 
-| Variable | Description | Default | Required |
-|----------|-------------|---------|----------|
-| `PORT` | Server port | `3053` | No |
-| `MISSIVE_API_KEY` | Missive API key for fetching message details | - | **Yes** |
-| `PERSISTENT_DIR` | Directory for temporary downloads | `{temp}/wexdownloader-temp` | No |
-| `HEADLESS` | Run browser in headless mode | `true` | No |
-| `MAX_RETRIES` | Number of retry attempts | `3` | No |
+| Downloaded filename | Type field | Destination |
+| --- | --- | --- |
+| Contains `GrandTotalReport` | `FuelReport` | `FUELREPORTWEBHOOK` |
+| Starts with `TransactionReport` | `FuelReport` | `FUELREPORTWEBHOOK` |
+| Exactly `EnhancedTransactionReport.csv` | `ItemizedFuelReport` | `FUELREPORTWEBHOOK` |
+| Anything else validated as PDF/CSV | `EFSReport` | `EFSREPORTWEBHOOK` |
 
-## How It Works
+PDFs are sent as `application/pdf`; CSV files are sent as `text/csv`. HTML challenge/error bodies disguised as reports are rejected.
 
-1. **Webhook Reception**: Receives Missive webhook with message ID
-2. **Message Fetch**: Uses Missive API to fetch full message details
-3. **URL Extraction**: Extracts download URL from message body
-4. **Browser Download**: Uses Playwright to download the file
-5. **Webhook Forward**: Sends file as multipart/form-data to specified webhook
-6. **Cleanup**: Removes temporary files and closes browser context
+## Configuration
 
-## Docker Deployment
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `PORT` | `3053` | HTTP listen port |
+| `PROCESSREPORT_TOKEN` | none | Secret required by protected POST endpoints |
+| `MISSIVE_API_KEY` | none | Fetches the full email from Missive |
+| `FUELREPORTWEBHOOK` | none | Fuel and itemized-fuel destination |
+| `EFSREPORTWEBHOOK` | none | EFS report destination |
+| `MAX_RETRIES` | `3` | Retries after the initial download/webhook attempt, range 0-10 |
+| `RETRY_DELAY_MS` | `2000` | Delay between retries |
+| `MAX_CONCURRENT_DOWNLOADS` | `1` | Simultaneous report jobs, range 1-8 |
+| `MAX_QUEUED_DOWNLOADS` | `20` | Waiting jobs before returning 429 |
+| `BROWSER_IDLE_MS` | `30000` | Close the browser after this idle period; 0 closes immediately |
+| `DOWNLOAD_TIMEOUT_MS` | `60000` | Per-attempt download timeout |
+| `MAX_FILE_BYTES` | `52428800` | Maximum accepted report size |
+| `MISSIVE_TIMEOUT_MS` | `10000` | Missive request timeout |
+| `WEBHOOK_TIMEOUT_MS` | `30000` | Destination webhook timeout |
+| `SHUTDOWN_TIMEOUT_MS` | `120000` | Maximum graceful-drain period |
 
-### Build and Run
+There is no `HEADLESS=false` mode in this production image. Visible debugging requires a separate full-Chromium development install and is intentionally excluded here.
 
-```bash
+## Test a live WEX link
+
+The verification command downloads only validated files, chooses collision-safe filenames, prints byte counts and SHA-256 hashes, and redacts query values from its output:
+
+```powershell
+npm run verify:live -- --output "$HOME\Downloads\WEX Minimal Browser Proof" `
+  "https://manage.fleetone.com/cards/CardsJob.action?getJobFile&fileId=..."
+```
+
+Pass multiple URLs to test them in one browser session. Treat these links as secrets: possession of a fresh link may grant access to its report.
+
+## Container deployment
+
+```powershell
 docker build -t wexdownloader .
-docker run -p 3053:3053 \
-  -e MISSIVE_API_KEY=your_api_key \
-  -e PERSISTENT_DIR=/app/temp \
-  wexdownloader
+docker run --init --rm -p 3053:3053 --env-file .env wexdownloader
 ```
 
-### Docker Compose
+Or run `docker compose up --build -d`. The Compose service uses an init process, drops Linux capabilities, prevents privilege escalation, and applies a 512 MiB memory limit, PID limit, and bounded shared-memory allocation. No persistent volume is required.
 
-```yaml
-version: '3.8'
-services:
-  wexdownloader:
-    image: wexdownloader
-    ports:
-      - "3053:3053"
-    environment:
-      - MISSIVE_API_KEY=${MISSIVE_API_KEY}
-      - PERSISTENT_DIR=/app/temp
-      - HEADLESS=true
-      - MAX_RETRIES=3
-    volumes:
-      - ./temp:/app/temp
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3053/health"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-```
+For Coolify, deploy the repository's `Dockerfile`, expose port 3053, add the four required secrets, and retain the `/health` check. The container runs as the unprivileged `node` user.
 
-### Coolify Deployment
+## Long-running behavior
 
-1. Create a new service in Coolify
-2. Connect this GitHub repository
-3. Add environment variables in Coolify:
-   - `MISSIVE_API_KEY`: Your Missive API key (required)
-   - `PERSISTENT_DIR`: `/app/temp` (recommended)
-   - `HEADLESS`: `true`
-   - `MAX_RETRIES`: `3`
-4. Deploy - Coolify will automatically detect the Dockerfile
+The browser instance has no persistent cookies or profile. Every report uses a fresh context, each retry uses a fresh page within that context, and all contexts close in `finally` paths. Browser launch is protected by a single shared promise, browser disconnects clear the singleton, queues and file buffers are bounded, network operations have timeouts, and SIGINT/SIGTERM drain accepted jobs before closing Chromium.
 
-## Missive Setup
+Those controls make the service suitable for continuous operation, but it should still be monitored like any network service. Keep Playwright pinned until newer browser versions are retested against WEX, rotate the endpoint token, and alert on repeated job failures or container restarts.
 
-1. Get your API key from Missive:
-   - Go to Settings → API → Personal API tokens
-   - Create a new token
-   - Copy the token to your `.env` file
+## Google Apps Script
 
-2. Set up webhook in Missive:
-   - Create a new rule or integration
-   - Set webhook URL to: `https://your-domain.com/processreport`
-   - Configure trigger conditions
-
-## Architecture
-
-- **Persistent Browser**: Browser instance stays running between requests (~500ms saved per request)
-- **Context Isolation**: Each request gets its own browser context for security
-- **Temp Management**: Each download gets a unique directory within the persistent directory
-- **Graceful Shutdown**: Properly closes browser on SIGINT/SIGTERM signals
-- **Verbose Logging**: Detailed console output with visual indicators (✓, ✗, ⚠️)
-
-## Error Handling
-
-- Automatic retry for failed downloads (configurable via `MAX_RETRIES`)
-- Automatic retry for failed webhook deliveries
-- Comprehensive error logging with stack traces
-- Proper cleanup even on failure
-- HTTP status codes for different error scenarios
-
-## Security
-
-- Runs as non-root user in Docker container
-- Input validation for all request parameters
-- Isolated browser contexts per request
-- No persistent storage of downloaded files
-- API key stored as environment variable
-
-## Troubleshooting
-
-### Missive API Key Not Working
-- Verify the API key is correct in your `.env` file
-- Check that the key has proper permissions in Missive
-- Look for error messages in console output
-
-### Downloads Failing
-- Check console logs for specific error messages
-- Verify the URL extraction is working (check logs for "Extracted download URL")
-- Try setting `HEADLESS=false` to see browser behavior
-- Increase `MAX_RETRIES` if downloads are timing out
-
-### Webhook Delivery Failing
-- Verify the webhook URL is correct and accessible
-- Check that the webhook accepts multipart/form-data
-- Review webhook response in console logs
-- Ensure file size isn't exceeding webhook limits
-
-### Browser Issues
-- Use `/restart-browser` endpoint to restart the browser
-- Check available system memory
-- Ensure all Playwright dependencies are installed in Docker
-
-## Development
-
-### Running Tests
-```bash
-npm test
-```
-
-### Debug Mode
-```bash
-# Set in .env file
-HEADLESS=false
-```
-
-This will show the browser window during downloads for debugging.
-
-## Contributing
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-## License
-
-This project is licensed under the MIT License.
-
-## Author
-
-Will Kalamaras
-
-## Google Apps Scripts Integration
-
-The `googleappscripts/` folder contains a supplementary Google Apps Script that works with Google Sheets to process and analyze the downloaded WEX reports. This is a separate tool that complements the main webhook server.
-
-### Features
-
-- **Automatic Processing**: Processes values on sheet edits via `onEdit()` trigger
-- **Day of Week Calculation**: Automatically determines the day of week for each date entry
-- **Total Calculations**: Sums Fuel and EFS charges for each row
-- **Pay Period Tracking**: Groups charges by Tuesday-Monday pay periods
-- **Weekly Totals**: Automatically aggregates data into weekly summaries
-- **Manual Processing**: Includes a custom menu item for manual value processing
-
-### Setup
-
-1. **Create Google Sheet**: Create a new Google Sheet with two tabs:
-   - "Running Totals" - For daily transaction data
-   - "Weekly Totals" - For aggregated weekly summaries
-
-2. **Add Script**: 
-   - Open Script Editor (Extensions → Apps Script)
-   - Copy contents of `googleappscripts/Wex Charges.gs`
-   - Save and authorize the script
-
-3. **Sheet Structure**:
-   
-   **Running Totals tab columns:**
-   - Column A: Raw Date (YYYY-MM-DD format)
-   - Column B: Day of Week (auto-calculated)
-   - Column C: Fuel Total
-   - Column D: EFS Total
-   - Column E: Wex Total (auto-calculated)
-   - Column F: Pay Period (auto-calculated)
-
-   **Weekly Totals tab columns:**
-   - Column A: Week (Pay Period range)
-   - Column B: Fuel Total
-   - Column C: EFS Total
-   - Column D: Wex Total
-
-### Usage
-
-1. **Automatic**: Simply enter date and charge values in the Running Totals sheet
-2. **Manual**: Use Custom Scripts → Process Values menu item to manually trigger processing
-3. **Weekly Aggregation**: Weekly totals are automatically updated when running totals change
-
-### Screenshots
-
-- `Running Totals View.png` - Example of the daily transaction tracking sheet
-- `Weekly Totals View.png` - Example of the weekly aggregation sheet
-
-## Support
-
-For issues and questions, please open an issue on [GitHub](https://github.com/wkalamaras/wexdownloader/issues).
+`googleappscripts/` contains the separate Google Sheets helper used to aggregate WEX charges. It is not part of the downloader container.
