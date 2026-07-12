@@ -27,25 +27,13 @@ npm test
 npm start
 ```
 
-Configure `.env` before starting. `PROCESSREPORT_TOKEN`, `MISSIVE_API_KEY`, `FUELREPORTWEBHOOK`, and `EFSREPORTWEBHOOK` are required for real report processing.
+Configure `.env` before starting. `MISSIVE_API_KEY`, `FUELREPORTWEBHOOK`, and `EFSREPORTWEBHOOK` are required for real report processing.
 
 ## API
 
 ### `POST /processreport`
 
-Send the original Missive webhook JSON and authenticate with either header:
-
-```http
-Authorization: Bearer <PROCESSREPORT_TOKEN>
-```
-
-or:
-
-```http
-X-Wex-Webhook-Token: <PROCESSREPORT_TOKEN>
-```
-
-The service validates the request, places it in the bounded queue, and immediately acknowledges it. Downloading and webhook delivery continue asynchronously. A full queue returns `429` with `Retry-After`; an unconfigured token returns `503`; a wrong token returns `401`. Authentication occurs before the bounded 2 MiB JSON body is parsed.
+Send the original Missive webhook JSON exactly as with the previous deployment. The service validates the request, places it in the bounded queue, and immediately acknowledges it. Downloading and webhook delivery continue asynchronously. A full queue returns `429` with `Retry-After`.
 
 Example body:
 
@@ -64,7 +52,7 @@ Returns process uptime, queue occupancy, configuration presence, and browser sta
 
 ### `POST /restart-browser`
 
-Uses the same token as `/processreport`. It returns `409` while jobs are active or queued. A manual restart is normally unnecessary because a disconnected browser is discarded and relaunched automatically.
+Returns `409` while jobs are active or queued. A manual restart is normally unnecessary because a disconnected browser is discarded and relaunched automatically.
 
 ## Report routing
 
@@ -81,8 +69,7 @@ PDFs are sent as `application/pdf`; CSV files are sent as `text/csv`. HTML chall
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
-| `PORT` | `3053` | HTTP listen port |
-| `PROCESSREPORT_TOKEN` | none | Secret required by protected POST endpoints |
+| `PORT` | `3053` | HTTP listen port; the existing Coolify app overrides this to `3035` |
 | `MISSIVE_API_KEY` | none | Fetches the full email from Missive |
 | `FUELREPORTWEBHOOK` | none | Fuel and itemized-fuel destination |
 | `EFSREPORTWEBHOOK` | none | EFS report destination |
@@ -119,13 +106,13 @@ docker run --init --rm -p 3053:3053 --env-file .env wexdownloader
 
 Or run `docker compose up --build -d`. The Compose service uses an init process, drops Linux capabilities, prevents privilege escalation, and applies a 512 MiB memory limit, PID limit, and bounded shared-memory allocation. No persistent volume is required.
 
-For Coolify, deploy the repository's `Dockerfile`, expose port 3053, add the four required secrets, and retain the `/health` check. The container runs as the unprivileged `node` user.
+For the existing Coolify application, retain its current `PORT=3035`, exposed port 3035, and three webhook/API variables. Keep the `/health` check. The container runs as the unprivileged `node` user.
 
 ## Long-running behavior
 
 The browser instance has no persistent cookies or profile. Every report uses a fresh context, each retry uses a fresh page within that context, and all contexts close in `finally` paths. Browser launch is protected by a single shared promise, browser disconnects clear the singleton, queues and file buffers are bounded, network operations have timeouts, and SIGINT/SIGTERM drain accepted jobs before closing Chromium.
 
-Those controls make the service suitable for continuous operation, but it should still be monitored like any network service. Keep Playwright pinned until newer browser versions are retested against WEX, rotate the endpoint token, and alert on repeated job failures or container restarts.
+Those controls make the service suitable for continuous operation, but it should still be monitored like any network service. Keep Playwright pinned until newer browser versions are retested against WEX, and alert on repeated job failures or container restarts.
 
 ## Google Apps Script
 

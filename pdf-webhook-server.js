@@ -1,6 +1,5 @@
 require('dotenv').config();
 
-const { timingSafeEqual } = require('crypto');
 const express = require('express');
 const axios = require('axios');
 const FormData = require('form-data');
@@ -34,15 +33,11 @@ const config = Object.freeze({
     shutdownTimeoutMs: readBoundedInteger('SHUTDOWN_TIMEOUT_MS', 120000, 1000, 600000),
     missiveApiKey: process.env.MISSIVE_API_KEY || '',
     fuelReportWebhook: process.env.FUELREPORTWEBHOOK || '',
-    efsReportWebhook: process.env.EFSREPORTWEBHOOK || '',
-    processReportToken: process.env.PROCESSREPORT_TOKEN || ''
+    efsReportWebhook: process.env.EFSREPORTWEBHOOK || ''
 });
 
 if (!config.missiveApiKey) {
     console.warn('MISSIVE_API_KEY is not configured; report jobs cannot fetch email details.');
-}
-if (!config.processReportToken) {
-    console.warn('PROCESSREPORT_TOKEN is not configured; protected POST endpoints will return 503.');
 }
 
 const downloader = new WexBrowserDownloader({
@@ -160,30 +155,6 @@ function redactSensitiveUrl(value) {
     } catch {
         return '<invalid URL>';
     }
-}
-
-function requestHasValidToken(req) {
-    if (!config.processReportToken) {
-        return false;
-    }
-
-    const authorization = req.get('authorization') || '';
-    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
-    const suppliedToken = req.get('x-wex-webhook-token') || bearerMatch?.[1] || '';
-    const expected = Buffer.from(config.processReportToken);
-    const supplied = Buffer.from(suppliedToken);
-
-    return expected.length === supplied.length && timingSafeEqual(expected, supplied);
-}
-
-function requireProcessReportToken(req, res, next) {
-    if (!config.processReportToken) {
-        return res.status(503).json({ error: 'PROCESSREPORT_TOKEN is not configured' });
-    }
-    if (!requestHasValidToken(req)) {
-        return res.status(401).json({ error: 'Unauthorized' });
-    }
-    return next();
 }
 
 function getMessageBody(messageData) {
@@ -474,9 +445,9 @@ function extractRequestData(body) {
 }
 
 const app = express();
-const jsonBodyParser = express.json({ limit: '2mb' });
+const jsonBodyParser = express.json({ limit: '50mb' });
 
-app.post('/processreport', requireProcessReportToken, jsonBodyParser, (req, res) => {
+app.post('/processreport', jsonBodyParser, (req, res) => {
     const extracted = extractRequestData(req.body);
     if (!extracted) {
         return res.status(400).json({
@@ -510,15 +481,14 @@ app.post('/processreport', requireProcessReportToken, jsonBodyParser, (req, res)
 
     return res.status(200).json({
         success: true,
-        message: 'Webhook received; report processing was queued',
+        message: 'Webhook received, processing download',
         messageId: extracted.messageId,
         conversationId: extracted.conversationId || null,
-        queue: downloadQueue.status(),
         timestamp: new Date().toISOString()
     });
 });
 
-app.post('/restart-browser', requireProcessReportToken, jsonBodyParser, async (req, res) => {
+app.post('/restart-browser', jsonBodyParser, async (req, res) => {
     const queueStatus = downloadQueue.status();
     if (queueStatus.active > 0 || queueStatus.queued > 0) {
         return res.status(409).json({
@@ -555,15 +525,18 @@ app.get('/health', (req, res) => {
 
     res.json({
         status: downloadQueue.accepting ? 'healthy' : 'draining',
+        port: config.port,
         downloader: 'playwright-chromium-headless-shell',
-        browser: browserStatus,
+        browser: browserStatus.connected ? 'running' : 'not initialized',
+        browserDetails: browserStatus,
         queue: downloadQueue.status(),
         config: {
+            headless: true,
             maxRetries: config.maxRetries,
+            persistentDir: process.env.PERSISTENT_DIR || null,
             browserIdleMs: config.browserIdleMs,
             downloadTimeoutMs: config.downloadTimeoutMs,
             maxFileBytes: config.maxFileBytes,
-            processReportTokenConfigured: !!config.processReportToken,
             missiveApiConfigured: !!config.missiveApiKey,
             fuelReportWebhookConfigured: !!config.fuelReportWebhook,
             efsReportWebhookConfigured: !!config.efsReportWebhook
@@ -578,7 +551,7 @@ app.use((error, req, res, next) => {
         return next(error);
     }
     if (error?.type === 'entity.too.large') {
-        return res.status(413).json({ error: 'JSON request body exceeds the 2 MB limit' });
+        return res.status(413).json({ error: 'JSON request body exceeds the 50 MB limit' });
     }
     if (error instanceof SyntaxError && Object.prototype.hasOwnProperty.call(error, 'body')) {
         return res.status(400).json({ error: 'Malformed JSON request body' });
@@ -599,7 +572,6 @@ function logStartup() {
     console.log(`Missive API configured: ${!!config.missiveApiKey}.`);
     console.log(`Fuel webhook configured: ${!!config.fuelReportWebhook}.`);
     console.log(`EFS webhook configured: ${!!config.efsReportWebhook}.`);
-    console.log(`Process endpoint token configured: ${!!config.processReportToken}.`);
 }
 
 function startServer() {

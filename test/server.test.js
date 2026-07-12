@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const { after, before, test } = require('node:test');
 const axios = require('axios');
 
-process.env.PROCESSREPORT_TOKEN = 'server-test-token';
 process.env.MAX_CONCURRENT_DOWNLOADS = '1';
 process.env.MAX_QUEUED_DOWNLOADS = '0';
 process.env.MISSIVE_API_KEY = 'server-test-missive-key';
@@ -41,11 +40,8 @@ after(async () => {
     }
 });
 
-async function post(path, { token, body = '{' } = {}) {
+async function post(path, { body = '{' } = {}) {
     const headers = { 'Content-Type': 'application/json' };
-    if (token) {
-        headers.Authorization = `Bearer ${token}`;
-    }
     return fetch(`${baseUrl}${path}`, {
         method: 'POST',
         headers,
@@ -59,24 +55,22 @@ test('health is healthy while the lazy browser is stopped', async () => {
 
     assert.equal(response.status, 200);
     assert.equal(health.status, 'healthy');
-    assert.equal(health.browser.state, 'stopped');
-    assert.equal(health.config.processReportTokenConfigured, true);
+    assert.equal(health.browser, 'not initialized');
+    assert.equal(health.browserDetails.state, 'stopped');
 });
 
-test('protected endpoints authenticate before parsing JSON', async () => {
-    const missingToken = await post('/processreport');
-    assert.equal(missingToken.status, 401);
-
-    const wrongToken = await post('/processreport', { token: 'wrong-token' });
-    assert.equal(wrongToken.status, 401);
-
-    const validTokenMalformedJson = await post('/processreport', {
-        token: 'server-test-token'
-    });
-    assert.equal(validTokenMalformedJson.status, 400);
-    assert.deepEqual(await validTokenMalformedJson.json(), {
+test('process endpoint keeps the existing public JSON webhook contract', async () => {
+    const malformedJson = await post('/processreport');
+    assert.equal(malformedJson.status, 400);
+    assert.deepEqual(await malformedJson.json(), {
         error: 'Malformed JSON request body'
     });
+
+    const missingMessage = await post('/processreport', {
+        body: '{}'
+    });
+    assert.equal(missingMessage.status, 400);
+    assert.equal((await missingMessage.json()).error, 'Missing message ID');
 });
 
 test('extracts only an allowlisted HTTPS WEX getJobFile URL', () => {
@@ -161,6 +155,59 @@ test('fetches, downloads, and forwards an itemized CSV with correct metadata', a
     }
 });
 
+test('acknowledges the existing Missive webhook shape without new headers', async () => {
+    const originalGet = axios.get;
+    const originalPost = axios.post;
+    const originalDownload = downloader.download;
+    let forwarded = false;
+
+    axios.get = async () => ({
+        data: {
+            messages: {
+                body: '<a href="https://manage.fleetone.com/cards/CardsJob.action?getJobFile&amp;fileId=test.jobdata">download</a>',
+                conversation: { id: 'conversation-from-api' }
+            }
+        }
+    });
+    downloader.download = async () => ({
+        buffer: Buffer.from('%PDF-1.4\n%%EOF', 'ascii'),
+        fileName: 'IssuedMoneyCodesReport.pdf',
+        contentType: 'application/pdf',
+        attempts: 1,
+        retries: 0
+    });
+    axios.post = async () => {
+        forwarded = true;
+        return { status: 200 };
+    };
+
+    try {
+        const response = await post('/processreport', {
+            body: JSON.stringify({
+                rule: { id: 'existing-rule' },
+                conversation: { id: 'conversation-from-webhook' },
+                message: { id: 'existing-message-id' }
+            })
+        });
+        const acknowledgement = await response.json();
+
+        assert.equal(response.status, 200);
+        assert.equal(acknowledgement.success, true);
+        assert.equal(acknowledgement.message, 'Webhook received, processing download');
+        assert.equal(acknowledgement.messageId, 'existing-message-id');
+        assert.equal(acknowledgement.conversationId, 'conversation-from-webhook');
+        assert.equal(typeof acknowledgement.timestamp, 'string');
+        assert.equal(Object.hasOwn(acknowledgement, 'queue'), false);
+
+        await downloadQueue.onIdle();
+        assert.equal(forwarded, true);
+    } finally {
+        axios.get = originalGet;
+        axios.post = originalPost;
+        downloader.download = originalDownload;
+    }
+});
+
 test('returns 429 before acknowledging work when the queue is full', async () => {
     let releaseTask;
     const blocker = new Promise(resolve => {
@@ -170,7 +217,6 @@ test('returns 429 before acknowledging work when the queue is full', async () =>
 
     try {
         const response = await post('/processreport', {
-            token: 'server-test-token',
             body: JSON.stringify({
                 latest_message: { id: 'test-message-id' }
             })
