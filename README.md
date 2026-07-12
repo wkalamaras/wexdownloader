@@ -73,6 +73,14 @@ PDFs are sent as `application/pdf`; CSV files are sent as `text/csv`. HTML chall
 | `MISSIVE_API_KEY` | none | Fetches the full email from Missive |
 | `FUELREPORTWEBHOOK` | none | Fuel and itemized-fuel destination |
 | `EFSREPORTWEBHOOK` | none | EFS report destination |
+| `SMTP_HOST` | none | SMTP server used for terminal report-failure alerts |
+| `SMTP_PORT` | `465` | SMTP server port |
+| `SMTP_SECURE` | `true` | Use implicit TLS (`false` for STARTTLS) |
+| `SMTP_USER` | none | SMTP username |
+| `SMTP_PASS` | none | SMTP password |
+| `SMTP_FROM` | none | Failure-alert sender address |
+| `SMTP_ALERT_TO` | none | Failure-alert recipient address |
+| `SMTP_TIMEOUT_MS` | `15000` | SMTP connection and send timeout |
 | `MAX_RETRIES` | `3` | Retries after the initial download/webhook attempt, range 0-10 |
 | `RETRY_DELAY_MS` | `2000` | Delay between retries |
 | `MAX_CONCURRENT_DOWNLOADS` | `1` | Simultaneous report jobs, range 1-8 |

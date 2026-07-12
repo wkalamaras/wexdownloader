@@ -4,6 +4,7 @@ const express = require('express');
 const axios = require('axios');
 const FormData = require('form-data');
 const { WexBrowserDownloader } = require('./wex-browser-downloader');
+const { createFailureNotifier } = require('./failure-email');
 
 function readBoundedInteger(name, fallback, minimum, maximum) {
     const rawValue = process.env[name];
@@ -31,9 +32,17 @@ const config = Object.freeze({
     missiveTimeoutMs: readBoundedInteger('MISSIVE_TIMEOUT_MS', 10000, 1000, 120000),
     webhookTimeoutMs: readBoundedInteger('WEBHOOK_TIMEOUT_MS', 30000, 1000, 300000),
     shutdownTimeoutMs: readBoundedInteger('SHUTDOWN_TIMEOUT_MS', 120000, 1000, 600000),
+    smtpPort: readBoundedInteger('SMTP_PORT', 465, 1, 65535),
+    smtpTimeoutMs: readBoundedInteger('SMTP_TIMEOUT_MS', 15000, 1000, 120000),
     missiveApiKey: process.env.MISSIVE_API_KEY || '',
     fuelReportWebhook: process.env.FUELREPORTWEBHOOK || '',
-    efsReportWebhook: process.env.EFSREPORTWEBHOOK || ''
+    efsReportWebhook: process.env.EFSREPORTWEBHOOK || '',
+    smtpHost: process.env.SMTP_HOST || '',
+    smtpSecure: process.env.SMTP_SECURE !== 'false',
+    smtpUser: process.env.SMTP_USER || '',
+    smtpPassword: process.env.SMTP_PASS || '',
+    smtpFrom: process.env.SMTP_FROM || '',
+    smtpAlertTo: process.env.SMTP_ALERT_TO || ''
 });
 
 if (!config.missiveApiKey) {
@@ -47,6 +56,17 @@ const downloader = new WexBrowserDownloader({
     maxFileBytes: config.maxFileBytes,
     browserIdleMs: config.browserIdleMs,
     logger: console
+});
+
+const failureNotifier = createFailureNotifier({
+    host: config.smtpHost,
+    port: config.smtpPort,
+    secure: config.smtpSecure,
+    user: config.smtpUser,
+    password: config.smtpPassword,
+    from: config.smtpFrom,
+    to: config.smtpAlertTo,
+    timeoutMs: config.smtpTimeoutMs
 });
 
 class BoundedTaskQueue {
@@ -464,11 +484,29 @@ app.post('/processreport', jsonBodyParser, (req, res) => {
 
     const accepted = downloadQueue.tryEnqueue(async () => {
         console.log(`Starting queued report ${redactIdentifier(extracted.messageId)}.`);
-        await processDownloadAsync(
-            extracted.requestData,
-            extracted.messageId,
-            extracted.conversationId
-        );
+        try {
+            await processDownloadAsync(
+                extracted.requestData,
+                extracted.messageId,
+                extracted.conversationId
+            );
+        } catch (error) {
+            const errorMessage = safeErrorMessage(error);
+            try {
+                const notification = await failureNotifier.notify({
+                    errorMessage,
+                    messageId: extracted.messageId,
+                    conversationId: extracted.conversationId,
+                    timestamp: new Date().toISOString()
+                });
+                if (notification.sent) {
+                    console.log(`Sent failure alert for report ${redactIdentifier(extracted.messageId)}.`);
+                }
+            } catch (notificationError) {
+                console.error(`Failure alert could not be sent: ${safeErrorMessage(notificationError)}`);
+            }
+            throw error;
+        }
     });
 
     if (!accepted) {
@@ -539,7 +577,8 @@ app.get('/health', (req, res) => {
             maxFileBytes: config.maxFileBytes,
             missiveApiConfigured: !!config.missiveApiKey,
             fuelReportWebhookConfigured: !!config.fuelReportWebhook,
-            efsReportWebhookConfigured: !!config.efsReportWebhook
+            efsReportWebhookConfigured: !!config.efsReportWebhook,
+            failureEmailConfigured: failureNotifier.enabled
         },
         uptime: process.uptime(),
         timestamp: new Date().toISOString()
@@ -572,6 +611,7 @@ function logStartup() {
     console.log(`Missive API configured: ${!!config.missiveApiKey}.`);
     console.log(`Fuel webhook configured: ${!!config.fuelReportWebhook}.`);
     console.log(`EFS webhook configured: ${!!config.efsReportWebhook}.`);
+    console.log(`Failure email configured: ${failureNotifier.enabled}.`);
 }
 
 function startServer() {

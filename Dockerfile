@@ -43,7 +43,7 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     && npm cache clean --force \
     && chown -R node:node /app /ms-playwright
 
-COPY --chown=node:node pdf-webhook-server.js wex-browser-downloader.js ./
+COPY --chown=node:node pdf-webhook-server.js wex-browser-downloader.js failure-email.js ./
 
 USER node
 

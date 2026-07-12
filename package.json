@@ -13,11 +13,12 @@
     "verify:live": "node scripts/verify-live.js"
   },
   "dependencies": {
-    "express": "^5.2.1",
-    "playwright": "1.61.0",
     "axios": "^1.18.1",
+    "dotenv": "^16.3.1",
+    "express": "^5.2.1",
     "form-data": "^4.0.6",
-    "dotenv": "^16.3.1"
+    "nodemailer": "^9.0.3",
+    "playwright": "1.61.0"
   },
   "devDependencies": {
     "nodemon": "^3.0.0"
