@@ -155,6 +155,34 @@ test('fetches, downloads, and forwards an itemized CSV with correct metadata', a
     }
 });
 
+test('preserves the validated WEX URL when processing fails', async () => {
+    const originalGet = axios.get;
+    const originalDownload = downloader.download;
+    const expectedUrl = 'https://manage.fleetone.com/cards/CardsJob.action?getJobFile&fileId=failed.jobdata';
+
+    axios.get = async () => ({
+        data: {
+            messages: {
+                body: `<a href="${expectedUrl}">download</a>`
+            }
+        }
+    });
+    downloader.download = async () => {
+        throw new Error('Downloaded file is empty');
+    };
+
+    try {
+        await assert.rejects(
+            processDownloadAsync({}, 'failed-message', 'failed-conversation'),
+            error => error.message === 'Downloaded file is empty'
+                && error.wexDownloadUrl === expectedUrl
+        );
+    } finally {
+        axios.get = originalGet;
+        downloader.download = originalDownload;
+    }
+});
+
 test('acknowledges the existing Missive webhook shape without new headers', async () => {
     const originalGet = axios.get;
     const originalPost = axios.post;

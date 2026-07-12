@@ -23,7 +23,7 @@ function createFailureNotifier(options = {}) {
         }))
         : null;
 
-    async function notify({ errorMessage, messageId, conversationId, timestamp }) {
+    async function notify({ errorMessage, messageId, conversationId, downloadUrl, timestamp }) {
         if (!enabled) {
             return { sent: false, reason: 'not-configured' };
         }
@@ -39,8 +39,7 @@ function createFailureNotifier(options = {}) {
             `Time: ${occurredAt}`,
             `Missive conversation: ${conversationUrl}`,
             `Missive message ID: ${messageId || 'Not available'}`,
-            '',
-            'The sensitive WEX download URL has intentionally been omitted.'
+            `WEX download URL: ${downloadUrl || 'Not available'}`
         ].join('\n');
 
         const info = await transporter.sendMail({

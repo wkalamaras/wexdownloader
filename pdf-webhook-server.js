@@ -400,39 +400,47 @@ function conversationFromMessageData(messageData) {
 
 async function processDownloadAsync(requestData, messageId, initialConversationId) {
     let conversationId = initialConversationId;
+    let downloadUrl = '';
     console.log(`Processing report for message ${redactIdentifier(messageId)}.`);
 
-    const messageData = await fetchMissiveMessage(messageId);
-    conversationId = conversationFromMessageData(messageData) || conversationId;
-    const downloadUrl = extractDownloadUrl(messageData);
-    const download = validateDownloadResult(await downloader.download(downloadUrl));
-    const { webhookUrl, reportType } = determineWebhookConfig(download.fileName);
-    const webhook = await sendToWebhook({
-        webhookUrl,
-        reportType,
-        fileBuffer: download.buffer,
-        fileName: download.fileName,
-        contentType: download.contentType,
-        conversationId,
-        messageId
-    });
+    try {
+        const messageData = await fetchMissiveMessage(messageId);
+        conversationId = conversationFromMessageData(messageData) || conversationId;
+        downloadUrl = extractDownloadUrl(messageData);
+        const download = validateDownloadResult(await downloader.download(downloadUrl));
+        const { webhookUrl, reportType } = determineWebhookConfig(download.fileName);
+        const webhook = await sendToWebhook({
+            webhookUrl,
+            reportType,
+            fileBuffer: download.buffer,
+            fileName: download.fileName,
+            contentType: download.contentType,
+            conversationId,
+            messageId
+        });
 
-    console.log(
-        `Processed ${download.fileName}: ${download.buffer.length} bytes, `
-        + `${download.retries} download retries, ${webhook.retries} webhook retries, `
-        + `webhook HTTP ${webhook.response.status}.`
-    );
+        console.log(
+            `Processed ${download.fileName}: ${download.buffer.length} bytes, `
+            + `${download.retries} download retries, ${webhook.retries} webhook retries, `
+            + `webhook HTTP ${webhook.response.status}.`
+        );
 
-    return {
-        fileName: download.fileName,
-        reportType,
-        bytes: download.buffer.length,
-        downloadAttempts: download.attempts,
-        downloadRetries: download.retries,
-        webhookAttempts: webhook.attempts,
-        webhookRetries: webhook.retries,
-        webhookStatus: webhook.response.status
-    };
+        return {
+            fileName: download.fileName,
+            reportType,
+            bytes: download.buffer.length,
+            downloadAttempts: download.attempts,
+            downloadRetries: download.retries,
+            webhookAttempts: webhook.attempts,
+            webhookRetries: webhook.retries,
+            webhookStatus: webhook.response.status
+        };
+    } catch (error) {
+        if (downloadUrl && error && typeof error === 'object') {
+            error.wexDownloadUrl = downloadUrl;
+        }
+        throw error;
+    }
 }
 
 function extractRequestData(body) {
@@ -497,6 +505,7 @@ app.post('/processreport', jsonBodyParser, (req, res) => {
                     errorMessage,
                     messageId: extracted.messageId,
                     conversationId: extracted.conversationId,
+                    downloadUrl: error?.wexDownloadUrl || '',
                     timestamp: new Date().toISOString()
                 });
                 if (notification.sent) {

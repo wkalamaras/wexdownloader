@@ -13,7 +13,7 @@ test('failure notifier stays disabled until every SMTP setting is present', asyn
     });
 });
 
-test('failure notifier sends safe report context without a WEX URL', async () => {
+test('failure notifier includes the validated WEX URL', async () => {
     let mail;
     const transporter = {
         sendMail: async value => {
@@ -36,6 +36,7 @@ test('failure notifier sends safe report context without a WEX URL', async () =>
         errorMessage: 'Downloaded file is empty',
         messageId: 'message-123',
         conversationId: 'conversation-456',
+        downloadUrl: 'https://manage.fleetone.com/cards/CardsJob.action?getJobFile&fileId=test.jobdata',
         timestamp: '2026-07-12T14:00:00.000Z'
     });
 
@@ -44,5 +45,5 @@ test('failure notifier sends safe report context without a WEX URL', async () =>
     assert.match(mail.text, /Downloaded file is empty/);
     assert.match(mail.text, /conversations\/conversation-456/);
     assert.match(mail.text, /message-123/);
-    assert.doesNotMatch(mail.text, /getJobFile|fileId=/i);
+    assert.match(mail.text, /getJobFile&fileId=test\.jobdata/i);
 });
