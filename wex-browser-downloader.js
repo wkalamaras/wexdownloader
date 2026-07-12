@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs/promises');
 const { chromium } = require('playwright');
 
 const DEFAULT_ALLOWED_HOSTS = Object.freeze([
@@ -279,14 +280,10 @@ function isDirectDownloadNavigationError(error) {
 }
 
 async function readDownloadToBuffer(download, maxFileBytes, downloadTimeoutMs) {
-    let stream;
     let timeoutHandle;
     const timeoutError = new DownloadTimeoutError(downloadTimeoutMs);
     const timeoutPromise = new Promise((resolve, reject) => {
         timeoutHandle = setTimeout(() => {
-            if (stream) {
-                stream.destroy();
-            }
             download.cancel().catch(() => {});
             reject(timeoutError);
         }, downloadTimeoutMs);
@@ -294,25 +291,21 @@ async function readDownloadToBuffer(download, maxFileBytes, downloadTimeoutMs) {
     });
 
     const readPromise = (async () => {
-        stream = await download.createReadStream();
-        if (!stream) {
+        // `download.path()` waits for Playwright to finish writing the browser's
+        // temporary file. This matches the old, reliable saveAs behavior and
+        // avoids zero-byte streams observed for WEX CSV downloads on Linux.
+        const downloadPath = await download.path();
+        if (!downloadPath) {
             throw new WexDownloaderError(
-                'Browser did not provide a download stream',
-                'DOWNLOAD_STREAM_UNAVAILABLE'
+                'Browser did not provide a completed download file',
+                'DOWNLOAD_FILE_UNAVAILABLE'
             );
         }
 
-        const chunks = [];
-        let totalBytes = 0;
-
-        for await (const chunk of stream) {
-            const bufferChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            totalBytes += bufferChunk.length;
-            if (totalBytes > maxFileBytes) {
-                stream.destroy();
-                throw new FileSizeLimitError(maxFileBytes);
-            }
-            chunks.push(bufferChunk);
+        const stats = await fs.stat(downloadPath);
+        if (stats.size > maxFileBytes) {
+            await download.cancel().catch(() => {});
+            throw new FileSizeLimitError(maxFileBytes);
         }
 
         const failure = await download.failure();
@@ -323,7 +316,7 @@ async function readDownloadToBuffer(download, maxFileBytes, downloadTimeoutMs) {
             );
         }
 
-        return Buffer.concat(chunks, totalBytes);
+        return fs.readFile(downloadPath);
     })();
 
     try {

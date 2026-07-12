@@ -259,7 +259,7 @@ test('enforces the in-memory download size limit', async () => {
     }
 });
 
-test('bounds a download stream that starts but never finishes', async () => {
+test('bounds a download that starts but never finishes', async () => {
     const timeoutDownloader = new WexBrowserDownloader({
         allowedHosts: ['127.0.0.1'],
         allowInsecureHttp: true,
