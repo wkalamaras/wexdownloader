@@ -6,7 +6,7 @@ The browser is deliberate: ordinary HTTP clients are rejected by WEX's Imperva J
 
 ## Why this build is lightweight
 
-- Playwright is pinned to `1.54.2`, whose Chromium headless shell 139 was verified against the live WEX links and uses materially less RAM than Playwright 1.61/Chromium 149.
+- Playwright is pinned to `1.66.0` and installs only its matching Chromium headless shell. The original memory figures below are from the previous Chromium 139 build.
 - The image is based on `node:22-bookworm-slim` with an explicit minimal runtime-library set.
 - `playwright install --only-shell chromium` omits full Chromium and GUI/X11 tooling.
 - One browser is launched lazily; each report gets an isolated temporary context.

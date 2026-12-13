@@ -38,9 +38,7 @@ RUN apt-get update \
 
 COPY package.json package-lock.json ./
 
-# Playwright 1.54's published advisory applies to macOS branded-browser
-# reinstall scripts that invoke `curl -k`; this Linux-only bundled Chromium
-# headless-shell installation does not execute those scripts.
+# Install only the bundled Chromium headless shell for the locked Playwright version.
 RUN npm ci --omit=dev --no-audit --no-fund \
     && npx playwright install --only-shell chromium \
     && npm cache clean --force \
